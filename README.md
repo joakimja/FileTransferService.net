@@ -126,6 +126,8 @@ If `--output` is provided, the file is saved exactly at that path on the client.
 
 If `--output` is omitted, the file is saved in the current working directory using the remote file name.
 
+Downloads are streamed in numbered parts and published locally only after every part is received. The destination directory must have enough free space for a temporary copy. Update both client and server: the new `get` command requires the chunked download endpoint. The legacy JSON download remains available for files up to 90,000,000 bytes.
+
 ## Delete File After Verification
 
 ```cmd

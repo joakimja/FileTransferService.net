@@ -153,6 +153,101 @@ public sealed class ChunkedTransferTests
         Assert.That(Directory.GetFiles(_storagePath), Has.Length.EqualTo(1));
     }
 
+    [TestCase(0)]
+    [TestCase(42)]
+    [TestCase(1440001)]
+    public async Task Download_ReceivesAllPartsAndReplacesOutput(int size)
+    {
+        _factory.Dispose();
+        _factory = new FileTransferApiFactory(_storagePath, "test-key", maxFileSizeBytes: 1);
+        Directory.CreateDirectory(_storagePath);
+        var bytes = new byte[size];
+        new Random(42).NextBytes(bytes);
+        await File.WriteAllBytesAsync(Path.Combine(_storagePath, "data.bin"), bytes);
+        var output = Path.Combine(_storagePath, "output.bin");
+        await File.WriteAllTextAsync(output, "old");
+        using var client = AuthorizedClient();
+
+        using var response = await FileDownloadService.DownloadAsync(client, "data.bin", output);
+
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That(await File.ReadAllBytesAsync(output), Is.EqualTo(bytes));
+        Assert.That(Directory.GetFiles(_storagePath, ".file-transfer-*.tmp"), Is.Empty);
+    }
+
+    [Test]
+    public async Task Download_RequiresAuthorizationAndReturnsNotFound()
+    {
+        using var unauthorized = _factory.CreateClient();
+        using var rejected = await unauthorized.GetAsync("/api/v1/files/data.bin/chunks");
+        Assert.That(rejected.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+        using var client = AuthorizedClient();
+        using var missing = await client.GetAsync("/api/v1/files/data.bin/chunks");
+        Assert.That(missing.StatusCode, Is.EqualTo(HttpStatusCode.NotFound));
+    }
+
+    [Test]
+    public async Task Download_AcceptsEncryptedKey()
+    {
+        _factory.Dispose();
+        _factory = new FileTransferApiFactory(_storagePath, "test-key", enableIpBasedKeyEncryption: true, clientIpAddresses: ["10.0.0.1"]);
+        Directory.CreateDirectory(_storagePath);
+        await File.WriteAllTextAsync(Path.Combine(_storagePath, "data.bin"), "secured");
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Encrypted-Api-Key", new ApiKeyProtectionService().Protect("test-key", "10.0.0.1"));
+
+        using var response = await FileDownloadService.DownloadAsync(client, "data.bin", Path.Combine(_storagePath, "output.bin"));
+
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That(await File.ReadAllTextAsync(Path.Combine(_storagePath, "output.bin")), Is.EqualTo("secured"));
+    }
+
+    [TestCase("missing")]
+    [TestCase("bad-base64")]
+    [TestCase("wrong-name")]
+    [TestCase("content-type")]
+    public async Task Download_InvalidResponsePreservesExistingOutput(string scenario)
+    {
+        Directory.CreateDirectory(_storagePath);
+        var output = Path.Combine(_storagePath, "output.bin");
+        await File.WriteAllTextAsync(output, "original");
+        var part = scenario switch
+        {
+            "missing" => new FileTransferChunk("data.bin", 2, 1, "YQ=="),
+            "bad-base64" => new FileTransferChunk("data.bin", 1, 1, "!"),
+            "wrong-name" => new FileTransferChunk("other.bin", 1, 1, "YQ=="),
+            _ => new FileTransferChunk("data.bin", 1, 1, "YQ==")
+        };
+        using var client = new HttpClient(new DownloadHandler(JsonSerializer.Serialize(part) + "\n", scenario == "content-type" ? "application/json" : "application/x-ndjson"))
+        {
+            BaseAddress = new Uri("http://localhost")
+        };
+
+        Assert.ThrowsAsync<InvalidDataException>(async () => await FileDownloadService.DownloadAsync(client, "data.bin", output));
+        Assert.That(await File.ReadAllTextAsync(output), Is.EqualTo("original"));
+        Assert.That(Directory.GetFiles(_storagePath, ".file-transfer-*.tmp"), Is.Empty);
+    }
+
+    [Test]
+    public async Task LegacyDownload_RejectsLargeFilesWithoutSerializing()
+    {
+        Directory.CreateDirectory(_storagePath);
+        await using (var file = File.Create(Path.Combine(_storagePath, "large.bin")))
+        {
+            file.SetLength(90_000_001);
+        }
+        using var client = AuthorizedClient();
+        using var response = await client.GetAsync("/api/v1/files/large.bin");
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.RequestEntityTooLarge));
+        Assert.That(await response.Content.ReadAsStringAsync(), Does.Contain("chunked download endpoint"));
+    }
+
+    private sealed class DownloadHandler(string body, string contentType) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, contentType) });
+    }
+
     private HttpClient AuthorizedClient()
     {
         var client = _factory.CreateClient();
