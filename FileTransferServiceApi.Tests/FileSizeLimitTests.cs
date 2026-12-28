@@ -140,7 +140,7 @@ public sealed class FileSizeLimitTests
         var part1 = new FileTransferChunk("data.bin", 2, 1, Convert.ToBase64String(new byte[3]), true);
         var part2 = new FileTransferChunk("data.bin", 2, 2, Convert.ToBase64String(new byte[1]), true);
         using var content = new StringContent(JsonSerializer.Serialize(part1) + "\n" + JsonSerializer.Serialize(part2) + "\n", Encoding.UTF8, "application/x-ndjson");
-        using var response = await client.PostAsync("/api/v1/files/chunks", content);
+        using var response = await client.PostAsync("/api/v1/files", content);
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.RequestEntityTooLarge));
         Assert.That(await File.ReadAllTextAsync(path), Is.EqualTo("original"));
         Assert.That(Directory.GetFiles(_storagePath), Has.Length.EqualTo(1));

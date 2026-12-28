@@ -20,7 +20,7 @@ There are two common flows in the service.
 1. The API starts and listens on the configured port.
 2. The client reads a local file from disk.
 3. The client sends the file size to `/api/v1/files/size-check`. If the server rejects it, the client does not send file contents.
-4. The client converts file bytes to base64 and sends them to `/api/v1/files` for small files or `/api/v1/files/chunks` for large or empty files. Files larger than 720,000 bytes are streamed in numbered parts.
+4. The client sends file bytes as base64 to `/api/v1/files`. Files larger than 720,000 bytes and empty files are streamed in numbered parts.
 5. The client includes a shared key in the HTTP header `X-Api-Key`.
 6. The API compares the key with its local configuration.
 7. If the key matches, the base64 payload is decoded into bytes.
@@ -34,8 +34,8 @@ There are two common flows in the service.
 3. The client sends an HTTP `GET` request to `/api/v1/files`.
 4. The client includes the shared key in the request header.
 5. The API validates the key and responds with information about the files in the folder.
-6. The client selects a file and downloads it with `GET /api/v1/files/{fileName}/chunks`.
-7. The API streams the file in numbered JSON parts.
+6. The client selects a file and downloads it with `GET /api/v1/files/{fileName}`.
+7. The API returns the original JSON format for small files and streams large files in numbered JSON parts when the client requests that format.
 8. The client verifies the file locally after download.
 9. When the file has been successfully verified, the client confirms it by sending `DELETE /api/v1/files/{fileName}`.
 10. The API removes the file from the folder so it is no longer returned by `list`.
@@ -82,7 +82,7 @@ Set `"Overwrite": true` in the request body to replace an existing file with the
 ### Receive a Chunked File
 
 ```http
-POST /api/v1/files/chunks
+POST /api/v1/files
 X-Api-Key: <shared-key>
 Content-Type: application/x-ndjson
 ```
@@ -96,7 +96,7 @@ The request body is a stream of UTF-8 JSON objects, one per line, including a ne
 
 `PartNumber` starts at 1 and must increase consecutively through `TotalParts`. The file name, total and overwrite flag must match on every part. Each `ContentBase64` is decoded separately and the decoded bytes are concatenated in order. The client uses 720,000 raw bytes per full part, so only the last part needs base64 padding. The API returns `200 OK` with the normal file response only after it has received exactly all parts and saved the file. Missing, duplicate, out-of-order, oversized, inconsistent or invalid parts fail without publishing or overwriting a file.
 
-The parts form **one HTTP request**, not independently retryable uploads. An interrupted request must be restarted from the beginning. Temporary disk space is needed both in the system temporary directory and in the storage directory; incomplete files are not listed. Ensure any reverse proxy permits the overall request size and duration. The built-in client and receiving API both need to be updated for this endpoint; the existing single-JSON endpoint remains available for older clients.
+The parts form **one HTTP request**, not independently retryable uploads. An interrupted request must be restarted from the beginning. Temporary disk space is needed both in the system temporary directory and in the storage directory; incomplete files are not listed. Ensure any reverse proxy permits the overall request size and duration. The built-in client and receiving API must both support NDJSON on the original URL. Older callers can continue to send the existing single-JSON request. The `/api/v1/files/chunks` URL from version 1.0.8 remains available for compatibility.
 
 ### Check File Size Before Upload
 
@@ -133,16 +133,17 @@ Response:
 
 ### Download a File
 
-The built-in client uses the authenticated chunked endpoint:
+The built-in client uses the same authenticated URL for all downloads and requests support for both formats:
 
 ```http
-GET /api/v1/files/example.txt/chunks
+GET /api/v1/files/example.txt
 X-Api-Key: <shared-key>
+Accept: application/x-ndjson, application/json
 ```
 
-The response is `application/x-ndjson`, with the same numbered part format and size limits described under Receive a Chunked File. An empty file is one empty part. All parts must arrive in order and the stream must finish successfully. The client writes to a temporary file in the destination directory and replaces the destination only after validation. Allow enough disk space and configure proxies for the response size and duration. Interrupted downloads must be restarted; the protocol does not include a checksum.
+For files over 720,000 bytes the response is `application/x-ndjson`, with the same numbered part format and size limits described under Receive a Chunked File. Smaller files and empty files use the original JSON response shown below. All parts must arrive in order and the stream must finish successfully. The client writes to a temporary file in the destination directory and replaces the destination only after validation. Allow enough disk space and configure proxies for the response size and duration. Interrupted downloads must be restarted; the protocol does not include a checksum.
 
-The upload limit `MaxFileSizeBytes` does not restrict downloads of already stored files. New clients require a server supporting the chunked download endpoint. Older clients can use the legacy endpoint below for files up to 90,000,000 bytes; larger files return `413 Payload Too Large` instead of a serializer error.
+The upload limit `MaxFileSizeBytes` does not restrict downloads of already stored files. Without an explicit NDJSON `Accept` header, the server returns the original JSON response for all sizes, streaming its base64 value for large files. Existing clients do not need a new URL, but may still be unable to parse very large JSON strings due to their own parser or memory limits. Updated clients and servers are needed to use the chunked format on this URL. The `/api/v1/files/{fileName}/chunks` URL from version 1.0.8 remains available for compatibility.
 
 Legacy endpoint:
 
@@ -483,8 +484,8 @@ C:\Tools\FileTransfer\report.pdf
 
 What happens during `get`:
 
-1. The client calls `GET /api/v1/files/{fileName}/chunks` on the API.
-2. The service streams the file as numbered JSON parts containing base64.
+1. The client calls `GET /api/v1/files/{fileName}` on the API.
+2. The service returns the original JSON for small files or streams numbered JSON parts for large files.
 3. The client creates the local output directory if it does not already exist.
 4. The client validates all parts and replaces the output with the completed temporary file.
 5. The file remains in the API storage until you explicitly confirm it with `delete`.
