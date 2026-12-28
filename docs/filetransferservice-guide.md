@@ -19,12 +19,12 @@ There are two common flows in the service.
 
 1. The API starts and listens on the configured port.
 2. The client reads a local file from disk.
-3. The client converts the file bytes to a base64 string.
-4. The client sends an HTTP `POST` request to the API at `/api/v1/files`.
+3. The client sends the file size to `/api/v1/files/size-check`. If the server rejects it, the client does not send file contents.
+4. The client converts file bytes to base64 and sends them to `/api/v1/files` for small files or `/api/v1/files/chunks` for large or empty files. Files larger than 720,000 bytes are streamed in numbered parts.
 5. The client includes a shared key in the HTTP header `X-Api-Key`.
 6. The API compares the key with its local configuration.
 7. If the key matches, the base64 payload is decoded into bytes.
-8. The API saves the file in the configured directory.
+8. For chunked uploads the API checks every part, then saves the file only after the complete request has arrived.
 9. The API responds with information about the file that was received.
 
 ### Scenario 2: List, Download, and Confirm Files
@@ -60,6 +60,8 @@ Response:
 
 ### Receive File
 
+The built-in sender checks the server limit before uploading. The server also checks actual decoded file size on both upload endpoints, including when callers bypass the preliminary check. Files over the configured limit return `413 Payload Too Large` and are not saved.
+
 ```http
 POST /api/v1/files
 X-Api-Key: <shared-key>
@@ -76,6 +78,39 @@ Request body:
 ```
 
 Set `"Overwrite": true` in the request body to replace an existing file with the same name. When omitted or `false`, a numbered suffix is added instead. The response's `FileName` contains the name actually stored.
+
+### Receive a Chunked File
+
+```http
+POST /api/v1/files/chunks
+X-Api-Key: <shared-key>
+Content-Type: application/x-ndjson
+```
+
+The request body is a stream of UTF-8 JSON objects, one per line, including a newline after the final object. Each JSON line including its newline must be strictly smaller than 1,000,000 bytes. For example:
+
+```text
+{"FileName":"example.txt","TotalParts":2,"PartNumber":1,"ContentBase64":"SGVsbG8g","Overwrite":false}
+{"FileName":"example.txt","TotalParts":2,"PartNumber":2,"ContentBase64":"d29ybGQ=","Overwrite":false}
+```
+
+`PartNumber` starts at 1 and must increase consecutively through `TotalParts`. The file name, total and overwrite flag must match on every part. Each `ContentBase64` is decoded separately and the decoded bytes are concatenated in order. The client uses 720,000 raw bytes per full part, so only the last part needs base64 padding. The API returns `200 OK` with the normal file response only after it has received exactly all parts and saved the file. Missing, duplicate, out-of-order, oversized, inconsistent or invalid parts fail without publishing or overwriting a file.
+
+The parts form **one HTTP request**, not independently retryable uploads. An interrupted request must be restarted from the beginning. Temporary disk space is needed both in the system temporary directory and in the storage directory; incomplete files are not listed. Ensure any reverse proxy permits the overall request size and duration. The built-in client and receiving API both need to be updated for this endpoint; the existing single-JSON endpoint remains available for older clients.
+
+### Check File Size Before Upload
+
+```http
+POST /api/v1/files/size-check
+X-Api-Key: <shared-key>
+Content-Type: application/json
+```
+
+```json
+{ "SizeInBytes": 123456 }
+```
+
+The size is the number of original file bytes, not the base64 length. A non-negative size at or below the server limit returns `200 OK` with `MaxFileSizeBytes`; a larger size returns `413 Payload Too Large` with the limit. This preliminary check does not reserve space or replace enforcement during the upload. Clients must stop if the check fails. New clients require a server that supports this endpoint; older clients can still use the existing upload endpoints but may send data before the limit is rejected.
 
 ### List Available Files
 
@@ -145,6 +180,7 @@ The section that controls the feature is:
     "Port": 5050,
     "SharedKey": "change-this-key",
     "StoragePath": "ReceivedFiles",
+    "MaxFileSizeBytes": 100000000,
     "EnableIpBasedKeyEncryption": false,
     "ClientIpAddresses": []
   }
@@ -201,6 +237,10 @@ If a file with the same name already exists, the next file is saved with a suffi
 - `report.txt`
 - `report_1.txt`
 - `report_2.txt`
+
+### `MaxFileSizeBytes`
+
+Maximum decoded file size in bytes, inclusive. The default is `100000000` bytes (100 MB). Set a positive integer in the server configuration, for example `"MaxFileSizeBytes": 250000000` for 250 MB, and restart the server. Zero and negative values are invalid. Large transfers also require sufficient temporary and storage disk space; this per-file limit does not limit aggregate disk usage or concurrent transfers.
 
 ### `EnableIpBasedKeyEncryption`
 
@@ -571,6 +611,10 @@ Action:
 
 - check `appsettings.json`
 - check file system permissions for `StoragePath`
+
+### `413 Payload Too Large`
+
+The file exceeds `FileTransfer:MaxFileSizeBytes`, or an HTTP server or proxy has its own request-size limit. Reduce the file size or adjust the appropriate server-side limit.
 
 ## Security Recommendations
 

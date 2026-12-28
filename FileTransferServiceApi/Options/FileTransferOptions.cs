@@ -10,6 +10,8 @@ public sealed class FileTransferOptions
 
     public string StoragePath { get; set; } = "ReceivedFiles";
 
+    public long MaxFileSizeBytes { get; set; } = 100_000_000;
+
     public bool Overwrite { get; set; }
 
     public bool EnableIpBasedKeyEncryption { get; set; }

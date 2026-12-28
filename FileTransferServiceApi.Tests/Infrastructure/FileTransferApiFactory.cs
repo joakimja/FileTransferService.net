@@ -11,13 +11,15 @@ public sealed class FileTransferApiFactory : WebApplicationFactory<Program>
         string sharedKey,
         bool enableIpBasedKeyEncryption = false,
         IEnumerable<string>? clientIpAddresses = null,
-        bool overwrite = false)
+        bool overwrite = false,
+        long? maxFileSizeBytes = null)
     {
         StoragePath = storagePath;
         SharedKey = sharedKey;
         EnableIpBasedKeyEncryption = enableIpBasedKeyEncryption;
         ClientIpAddresses = clientIpAddresses?.ToArray() ?? [];
         Overwrite = overwrite;
+        MaxFileSizeBytes = maxFileSizeBytes;
     }
 
     public string StoragePath { get; }
@@ -27,6 +29,8 @@ public sealed class FileTransferApiFactory : WebApplicationFactory<Program>
     public bool EnableIpBasedKeyEncryption { get; }
 
     public bool Overwrite { get; }
+
+    public long? MaxFileSizeBytes { get; }
 
     public IReadOnlyList<string> ClientIpAddresses { get; }
 
@@ -43,6 +47,11 @@ public sealed class FileTransferApiFactory : WebApplicationFactory<Program>
                 ["FileTransfer:Overwrite"] = Overwrite.ToString(),
                 ["FileTransfer:EnableIpBasedKeyEncryption"] = EnableIpBasedKeyEncryption.ToString()
             };
+
+            if (MaxFileSizeBytes.HasValue)
+            {
+                settings["FileTransfer:MaxFileSizeBytes"] = MaxFileSizeBytes.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
 
             for (var i = 0; i < ClientIpAddresses.Count; i++)
             {

@@ -4,6 +4,7 @@ using FileTransferServiceApi.Options;
 using FileTransferServiceApi.Presentation.CommandLine;
 using FileTransferServiceApi.Services;
 using Microsoft.AspNetCore.Http.Json;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Options;
 using System.Net.Http.Json;
 using System.Net;
@@ -37,8 +38,10 @@ if (serverStartupArguments.HasOverrides)
     builder.Configuration.AddInMemoryCollection(serverStartupArguments.ToConfigurationOverrides());
 }
 
-builder.Services.Configure<FileTransferOptions>(
-    builder.Configuration.GetSection(FileTransferOptions.SectionName));
+builder.Services.AddOptions<FileTransferOptions>()
+    .Bind(builder.Configuration.GetSection(FileTransferOptions.SectionName))
+    .Validate(options => options.MaxFileSizeBytes > 0, "FileTransfer:MaxFileSizeBytes must be greater than zero.")
+    .ValidateOnStart();
 
 builder.Services.Configure<JsonOptions>(options =>
 {
@@ -55,6 +58,74 @@ var transferOptions = builder.Configuration
 builder.WebHost.UseUrls($"http://0.0.0.0:{transferOptions.Port}");
 
 var app = builder.Build();
+
+app.MapPost("/api/v1/files/size-check", (
+    FileSizeCheckRequest request,
+    HttpRequest httpRequest,
+    IOptions<FileTransferOptions> options,
+    IApiKeyProtectionService keyProtection,
+    ILogger<Program> logger) =>
+{
+    var authorizationResult = AuthorizeRequest(httpRequest, options.Value, keyProtection, logger);
+    if (authorizationResult is not null)
+    {
+        return authorizationResult;
+    }
+
+    if (request.SizeInBytes is null or < 0)
+    {
+        return Results.BadRequest(new { error = "SizeInBytes must be a non-negative integer." });
+    }
+
+    if (request.SizeInBytes > options.Value.MaxFileSizeBytes)
+    {
+        return FileTooLarge(options.Value.MaxFileSizeBytes);
+    }
+
+    return Results.Ok(new { MaxFileSizeBytes = options.Value.MaxFileSizeBytes });
+});
+
+app.MapPost("/api/v1/files/chunks", async (
+    HttpRequest request,
+    IOptions<FileTransferOptions> options,
+    IFileStorageService storage,
+    IApiKeyProtectionService keyProtection,
+    ILogger<Program> logger,
+    CancellationToken cancellationToken) =>
+{
+    var authorizationResult = AuthorizeRequest(request, options.Value, keyProtection, logger);
+    if (authorizationResult is not null)
+    {
+        return authorizationResult;
+    }
+
+    if (!System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(request.ContentType, out var contentType) ||
+        !string.Equals(contentType.MediaType, "application/x-ndjson", StringComparison.OrdinalIgnoreCase))
+    {
+        return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
+    }
+
+    var sizeFeature = request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>();
+    if (sizeFeature is { IsReadOnly: false })
+    {
+        sizeFeature.MaxRequestBodySize = null;
+    }
+
+    try
+    {
+        var storedFile = await ChunkedFileTransfer.ReceiveAsync(request.Body, storage, options.Value.Overwrite, options.Value.MaxFileSizeBytes, cancellationToken);
+        logger.LogInformation("Stored transferred file {FileName} at {Path}.", storedFile.FileName, storedFile.StoredPath);
+        return Results.Ok(new FileTransferResponse(storedFile.FileName, storedFile.StoredPath, storedFile.SizeInBytes, DateTimeOffset.UtcNow));
+    }
+    catch (InvalidDataException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+    catch (FileSizeLimitExceededException)
+    {
+        return FileTooLarge(options.Value.MaxFileSizeBytes);
+    }
+});
 
 app.MapGet("/health", (HttpContext httpContext, IOptions<FileTransferOptions> options) =>
 {
@@ -102,6 +173,11 @@ app.MapPost("/api/v1/files", async (
         {
             [nameof(request.ContentBase64)] = ["ContentBase64 must be a valid base64 string."]
         });
+    }
+
+    if (fileBytes.LongLength > options.Value.MaxFileSizeBytes)
+    {
+        return FileTooLarge(options.Value.MaxFileSizeBytes);
     }
 
     var storedFile = await fileStorageService.SaveAsync(request.FileName, fileBytes, request.Overwrite || options.Value.Overwrite, cancellationToken);
@@ -203,7 +279,8 @@ static async Task RunCommandAsync(ClientCommand clientCommand)
 {
     using var httpClient = new HttpClient
     {
-        BaseAddress = new Uri(clientCommand.TargetUrl, UriKind.Absolute)
+        BaseAddress = new Uri(clientCommand.TargetUrl, UriKind.Absolute),
+        Timeout = clientCommand is SendFileCommand ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(100)
     };
 
     if (!await ConfigureAuthenticationAsync(httpClient, clientCommand.SharedKey))
@@ -237,13 +314,18 @@ static async Task RunSendAsync(HttpClient httpClient, SendFileCommand senderComm
         return;
     }
 
-    var fileBytes = await File.ReadAllBytesAsync(senderCommand.FilePath);
-    var request = new FileTransferRequest(
-        Path.GetFileName(senderCommand.FilePath),
-        Convert.ToBase64String(fileBytes));
-    var response = await httpClient.PostAsJsonAsync("/api/v1/files", request);
-
-    await WriteResponseOrFailAsync(response, "Transfer completed successfully.", "Transfer failed");
+    try
+    {
+        await using var source = new FileStream(senderCommand.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true);
+        var fileName = Path.GetFileName(senderCommand.FilePath);
+        using var response = await FileTransferSender.SendAsync(httpClient, source, fileName);
+        await WriteResponseOrFailAsync(response, "Transfer completed successfully.", "Transfer failed");
+    }
+    catch (Exception ex) when (ex is IOException or HttpRequestException or TaskCanceledException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"Transfer failed: {ex.Message}");
+        Environment.ExitCode = 1;
+    }
 }
 
 static async Task RunListAsync(HttpClient httpClient)
@@ -335,7 +417,8 @@ static async Task<bool> IsIpBasedEncryptionEnabledAsync(HttpClient httpClient)
 {
     try
     {
-        using var response = await httpClient.GetAsync("/health");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100));
+        using var response = await httpClient.GetAsync("/health", timeout.Token);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -376,6 +459,10 @@ static async Task WriteFailureAsync(HttpResponseMessage response, string operati
     Console.Error.WriteLine($"{operationName} ({(int)response.StatusCode}): {responseText}");
     Environment.ExitCode = 1;
 }
+
+static IResult FileTooLarge(long maxFileSizeBytes) =>
+    Results.Json(new { error = $"File exceeds the server limit of {maxFileSizeBytes} bytes.", MaxFileSizeBytes = maxFileSizeBytes },
+        statusCode: StatusCodes.Status413PayloadTooLarge);
 
 static IResult? AuthorizeRequest(
     HttpRequest httpRequest,

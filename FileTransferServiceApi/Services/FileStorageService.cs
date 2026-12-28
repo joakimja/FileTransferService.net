@@ -7,6 +7,8 @@ public interface IFileStorageService
 {
     Task<StoredFileResult> SaveAsync(string incomingFileName, byte[] content, bool overwrite, CancellationToken cancellationToken);
 
+    Task<StoredFileResult> SaveAsync(string incomingFileName, Stream content, bool overwrite, CancellationToken cancellationToken);
+
     Task<IReadOnlyList<StoredFileEntry>> ListAsync(CancellationToken cancellationToken);
 
     Task<StoredFileContent?> GetAsync(string fileName, CancellationToken cancellationToken);
@@ -16,6 +18,40 @@ public interface IFileStorageService
 
 public sealed class FileStorageService(IOptions<FileTransferOptions> options) : IFileStorageService
 {
+    public async Task<StoredFileResult> SaveAsync(string incomingFileName, Stream content, bool overwrite, CancellationToken cancellationToken)
+    {
+        var sanitizedFileName = Path.GetFileName(incomingFileName);
+        if (string.IsNullOrWhiteSpace(sanitizedFileName) || sanitizedFileName is "." or "..")
+        {
+            throw new InvalidOperationException("Incoming file name is invalid.");
+        }
+
+        var storageRoot = EnsureStorageRoot();
+        var stagingDirectory = Path.Combine(storageRoot, ".transfers");
+        Directory.CreateDirectory(stagingDirectory);
+        var stagingPath = Path.Combine(stagingDirectory, Guid.NewGuid().ToString("N"));
+        try
+        {
+            long length;
+            await using (var staging = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
+            {
+                await content.CopyToAsync(staging, cancellationToken);
+                length = staging.Length;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var targetPath = overwrite
+                ? Path.Combine(storageRoot, sanitizedFileName)
+                : GetUniquePath(storageRoot, sanitizedFileName);
+            File.Move(stagingPath, targetPath, overwrite);
+            return new StoredFileResult(Path.GetFileName(targetPath), targetPath, length);
+        }
+        finally
+        {
+            File.Delete(stagingPath);
+        }
+    }
+
     public async Task<StoredFileResult> SaveAsync(string incomingFileName, byte[] content, bool overwrite, CancellationToken cancellationToken)
     {
         var sanitizedFileName = Path.GetFileName(incomingFileName);

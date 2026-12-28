@@ -56,6 +56,7 @@ Use `net8.0` when you want the LTS target. Use `net10.0` when the target compute
     "Port": 5050,
     "SharedKey": "my-secret-key",
     "StoragePath": "ReceivedFiles",
+    "MaxFileSizeBytes": 100000000,
     "EnableIpBasedKeyEncryption": false,
     "ClientIpAddresses": []
   }
@@ -89,6 +90,10 @@ FileTransferServiceApi.exe --port 8080 --folder C:\FileTransfer\Inbox --password
 ## Send File
 
 For API uploads, include `"Overwrite": true` in the JSON body to replace an existing file with the same name. If omitted or `false`, the upload is saved with a numbered suffix instead. See the [operations guide](docs/filetransferservice-guide.md) for the request format.
+
+The client automatically streams large files as numbered JSON parts, each smaller than 1,000,000 bytes. The receiving API publishes the file only after all parts arrive in order. Both client and API must support the chunked endpoint for these transfers.
+
+The server accepts files up to 100,000,000 bytes (100 MB) by default. Set `FileTransfer:MaxFileSizeBytes` in the server's `appsettings.json` to a positive number of bytes to change the limit. The client checks the file size with the server before uploading; an oversized file is rejected without sending its contents. Update both client and server to versions supporting the size-check endpoint.
 
 ```cmd
 cd C:\FileTransferService
