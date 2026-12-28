@@ -21,10 +21,18 @@ public static class ChunkedFileTransfer
         var tempPath = Path.Combine(Path.GetTempPath(), $"file-transfer-{Guid.NewGuid():N}.tmp");
         await using var temp = new FileStream(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920,
             FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+        var first = await ReceivePartsAsync(body, temp, maxFileSizeBytes, cancellationToken);
+        temp.Position = 0;
+        return await storage.SaveAsync(first.FileName, temp, first.Overwrite || serverOverwrite, cancellationToken);
+    }
+
+    public static async Task<FileTransferChunk> ReceivePartsAsync(Stream body, Stream destination, long maxFileSizeBytes, CancellationToken cancellationToken)
+    {
         var buffer = new byte[81920];
         using var line = new MemoryStream();
         FileTransferChunk? first = null;
         long expectedPart = 1;
+        long receivedBytes = 0;
 
         while (true)
         {
@@ -75,12 +83,13 @@ public static class ChunkedFileTransfer
                     throw new InvalidDataException("Invalid base64 in file part.", ex);
                 }
 
-                if (bytes.LongLength > maxFileSizeBytes - temp.Length)
+                if (bytes.LongLength > maxFileSizeBytes - receivedBytes)
                 {
                     throw new FileSizeLimitExceededException(maxFileSizeBytes);
                 }
 
-                await temp.WriteAsync(bytes, cancellationToken);
+                await destination.WriteAsync(bytes, cancellationToken);
+                receivedBytes += bytes.LongLength;
                 first ??= part;
                 expectedPart++;
                 line.SetLength(0);
@@ -100,8 +109,7 @@ public static class ChunkedFileTransfer
             throw new InvalidDataException("Transfer ended before all file parts were received.");
         }
 
-        temp.Position = 0;
-        return await storage.SaveAsync(first.FileName, temp, first.Overwrite || serverOverwrite, cancellationToken);
+        return first;
     }
 
     private static bool IsValidFileName(string? fileName)

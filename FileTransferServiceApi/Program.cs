@@ -214,6 +214,35 @@ app.MapGet("/api/v1/files", async (
     return Results.Ok(response);
 });
 
+app.MapGet("/api/v1/files/{fileName}/chunks", async (
+    string fileName,
+    HttpRequest httpRequest,
+    IOptions<FileTransferOptions> options,
+    IFileStorageService fileStorageService,
+    IApiKeyProtectionService apiKeyProtectionService,
+    ILogger<Program> logger,
+    CancellationToken cancellationToken) =>
+{
+    var authorizationResult = AuthorizeRequest(httpRequest, options.Value, apiKeyProtectionService, logger);
+    if (authorizationResult is not null)
+    {
+        return authorizationResult;
+    }
+
+    var storedFile = await fileStorageService.OpenReadAsync(fileName, cancellationToken);
+    if (storedFile is null)
+    {
+        return Results.NotFound();
+    }
+
+    httpRequest.HttpContext.Response.RegisterForDisposeAsync(storedFile.Content);
+    return Results.Stream(async output =>
+    {
+        using var content = ChunkedFileTransfer.CreateContent(storedFile.Content, storedFile.FileName);
+        await content.CopyToAsync(output, cancellationToken);
+    }, "application/x-ndjson");
+});
+
 app.MapGet("/api/v1/files/{fileName}", async (
     string fileName,
     HttpRequest httpRequest,
@@ -230,18 +259,23 @@ app.MapGet("/api/v1/files/{fileName}", async (
         return authorizationResult;
     }
 
-    var storedFile = await fileStorageService.GetAsync(fileName, cancellationToken);
+    var storedFile = await fileStorageService.OpenReadAsync(fileName, cancellationToken);
 
     if (storedFile is null)
     {
         return Results.NotFound();
     }
 
-    return Results.Ok(new StoredFileContentResponse(
-        storedFile.FileName,
-        Convert.ToBase64String(storedFile.Content),
-        storedFile.SizeInBytes,
-        storedFile.LastModifiedUtc));
+    await using var source = storedFile.Content;
+    const int maxLegacyFileBytes = 90_000_000;
+    if (source.Length > maxLegacyFileBytes)
+    {
+        return Results.Problem("File is too large for the legacy JSON endpoint. Use the chunked download endpoint.", statusCode: StatusCodes.Status413PayloadTooLarge);
+    }
+
+    var bytes = new byte[(int)source.Length];
+    await source.ReadExactlyAsync(bytes, cancellationToken);
+    return Results.Ok(new StoredFileContentResponse(storedFile.FileName, Convert.ToBase64String(bytes), bytes.LongLength, storedFile.LastModifiedUtc));
 });
 
 app.MapDelete("/api/v1/files/{fileName}", async (
@@ -280,7 +314,7 @@ static async Task RunCommandAsync(ClientCommand clientCommand)
     using var httpClient = new HttpClient
     {
         BaseAddress = new Uri(clientCommand.TargetUrl, UriKind.Absolute),
-        Timeout = clientCommand is SendFileCommand ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(100)
+        Timeout = clientCommand is SendFileCommand or GetFileCommand ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(100)
     };
 
     if (!await ConfigureAuthenticationAsync(httpClient, clientCommand.SharedKey))
@@ -354,34 +388,22 @@ static async Task RunListAsync(HttpClient httpClient)
 
 static async Task RunGetAsync(HttpClient httpClient, GetFileCommand getFileCommand)
 {
-    var response = await httpClient.GetAsync($"/api/v1/files/{Uri.EscapeDataString(getFileCommand.RemoteFileName)}");
-
-    if (!response.IsSuccessStatusCode)
+    try
     {
-        await WriteFailureAsync(response, "Download failed");
-        return;
+        using var response = await FileDownloadService.DownloadAsync(httpClient, getFileCommand.RemoteFileName, getFileCommand.OutputPath);
+        if (!response.IsSuccessStatusCode)
+        {
+            await WriteFailureAsync(response, "Download failed");
+            return;
+        }
+
+        Console.WriteLine($"Downloaded {getFileCommand.RemoteFileName} to {Path.GetFullPath(getFileCommand.OutputPath)}");
     }
-
-    var payload = await response.Content.ReadFromJsonAsync<StoredFileContentResponse>();
-
-    if (payload is null)
+    catch (Exception ex) when (ex is IOException or InvalidDataException or HttpRequestException or TaskCanceledException or UnauthorizedAccessException)
     {
-        Console.Error.WriteLine("Download failed: response payload was empty.");
+        Console.Error.WriteLine($"Download failed: {ex.Message}");
         Environment.ExitCode = 1;
-        return;
     }
-
-    var outputDirectory = Path.GetDirectoryName(Path.GetFullPath(getFileCommand.OutputPath));
-
-    if (!string.IsNullOrWhiteSpace(outputDirectory))
-    {
-        Directory.CreateDirectory(outputDirectory);
-    }
-
-    var fileBytes = Convert.FromBase64String(payload.ContentBase64);
-    await File.WriteAllBytesAsync(getFileCommand.OutputPath, fileBytes);
-
-    Console.WriteLine($"Downloaded {payload.FileName} to {Path.GetFullPath(getFileCommand.OutputPath)}");
 }
 
 static async Task RunDeleteAsync(HttpClient httpClient, DeleteFileCommand deleteFileCommand)

@@ -13,6 +13,8 @@ public interface IFileStorageService
 
     Task<StoredFileContent?> GetAsync(string fileName, CancellationToken cancellationToken);
 
+    Task<StoredFileStream?> OpenReadAsync(string fileName, CancellationToken cancellationToken);
+
     Task<bool> DeleteAsync(string fileName, CancellationToken cancellationToken);
 }
 
@@ -91,6 +93,28 @@ public sealed class FileStorageService(IOptions<FileTransferOptions> options) : 
             .ToArray();
 
         return Task.FromResult<IReadOnlyList<StoredFileEntry>>(files);
+    }
+
+    public Task<StoredFileStream?> OpenReadAsync(string fileName, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var fullPath = TryResolveExistingFilePath(fileName);
+        if (fullPath is null)
+        {
+            return Task.FromResult<StoredFileStream?>(null);
+        }
+
+        try
+        {
+            var fileInfo = new FileInfo(fullPath);
+            var lastModifiedUtc = new DateTimeOffset(fileInfo.LastWriteTimeUtc, TimeSpan.Zero);
+            var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true);
+            return Task.FromResult<StoredFileStream?>(new StoredFileStream(fileInfo.Name, stream, lastModifiedUtc));
+        }
+        catch (FileNotFoundException)
+        {
+            return Task.FromResult<StoredFileStream?>(null);
+        }
     }
 
     public async Task<StoredFileContent?> GetAsync(string fileName, CancellationToken cancellationToken)
@@ -176,6 +200,8 @@ public sealed class FileStorageService(IOptions<FileTransferOptions> options) : 
 public sealed record StoredFileResult(string FileName, string StoredPath, long SizeInBytes);
 
 public sealed record StoredFileEntry(string FileName, long SizeInBytes, DateTimeOffset LastModifiedUtc);
+
+public sealed record StoredFileStream(string FileName, Stream Content, DateTimeOffset LastModifiedUtc);
 
 public sealed record StoredFileContent(
     string FileName,

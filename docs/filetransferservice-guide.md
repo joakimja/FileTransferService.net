@@ -34,8 +34,8 @@ There are two common flows in the service.
 3. The client sends an HTTP `GET` request to `/api/v1/files`.
 4. The client includes the shared key in the request header.
 5. The API validates the key and responds with information about the files in the folder.
-6. The client selects a file and downloads it with `GET /api/v1/files/{fileName}`.
-7. The API returns the requested file content and metadata.
+6. The client selects a file and downloads it with `GET /api/v1/files/{fileName}/chunks`.
+7. The API streams the file in numbered JSON parts.
 8. The client verifies the file locally after download.
 9. When the file has been successfully verified, the client confirms it by sending `DELETE /api/v1/files/{fileName}`.
 10. The API removes the file from the folder so it is no longer returned by `list`.
@@ -132,6 +132,19 @@ Response:
 ```
 
 ### Download a File
+
+The built-in client uses the authenticated chunked endpoint:
+
+```http
+GET /api/v1/files/example.txt/chunks
+X-Api-Key: <shared-key>
+```
+
+The response is `application/x-ndjson`, with the same numbered part format and size limits described under Receive a Chunked File. An empty file is one empty part. All parts must arrive in order and the stream must finish successfully. The client writes to a temporary file in the destination directory and replaces the destination only after validation. Allow enough disk space and configure proxies for the response size and duration. Interrupted downloads must be restarted; the protocol does not include a checksum.
+
+The upload limit `MaxFileSizeBytes` does not restrict downloads of already stored files. New clients require a server supporting the chunked download endpoint. Older clients can use the legacy endpoint below for files up to 90,000,000 bytes; larger files return `413 Payload Too Large` instead of a serializer error.
+
+Legacy endpoint:
 
 ```http
 GET /api/v1/files/example.txt
@@ -470,10 +483,10 @@ C:\Tools\FileTransfer\report.pdf
 
 What happens during `get`:
 
-1. The client calls `GET /api/v1/files/{fileName}` on the API.
-2. The service returns the file content as base64 together with file metadata.
+1. The client calls `GET /api/v1/files/{fileName}/chunks` on the API.
+2. The service streams the file as numbered JSON parts containing base64.
 3. The client creates the local output directory if it does not already exist.
-4. The client writes the downloaded file to disk.
+4. The client validates all parts and replaces the output with the completed temporary file.
 5. The file remains in the API storage until you explicitly confirm it with `delete`.
 
 Example output:
