@@ -10,6 +10,7 @@ using System.Net.Http.Json;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Text.Json;
 
 if (ClientCommand.TryParse(args, out var clientCommand, out var parseError))
 {
@@ -85,13 +86,15 @@ app.MapPost("/api/v1/files/size-check", (
     return Results.Ok(new { MaxFileSizeBytes = options.Value.MaxFileSizeBytes });
 });
 
-app.MapPost("/api/v1/files/chunks", async (
+app.MapPost("/api/v1/files/chunks", ReceiveChunkedFileAsync);
+
+static async Task<IResult> ReceiveChunkedFileAsync(
     HttpRequest request,
     IOptions<FileTransferOptions> options,
     IFileStorageService storage,
     IApiKeyProtectionService keyProtection,
     ILogger<Program> logger,
-    CancellationToken cancellationToken) =>
+    CancellationToken cancellationToken)
 {
     var authorizationResult = AuthorizeRequest(request, options.Value, keyProtection, logger);
     if (authorizationResult is not null)
@@ -125,7 +128,7 @@ app.MapPost("/api/v1/files/chunks", async (
     {
         return FileTooLarge(options.Value.MaxFileSizeBytes);
     }
-});
+}
 
 app.MapGet("/health", (HttpContext httpContext, IOptions<FileTransferOptions> options) =>
 {
@@ -137,7 +140,6 @@ app.MapGet("/health", (HttpContext httpContext, IOptions<FileTransferOptions> op
 });
 
 app.MapPost("/api/v1/files", async (
-    FileTransferRequest request,
     HttpRequest httpRequest,
     IOptions<FileTransferOptions> options,
     IFileStorageService fileStorageService,
@@ -150,6 +152,32 @@ app.MapPost("/api/v1/files", async (
     if (authorizationResult is not null)
     {
         return authorizationResult;
+    }
+
+    if (System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(httpRequest.ContentType, out var mediaType) &&
+        string.Equals(mediaType.MediaType, "application/x-ndjson", StringComparison.OrdinalIgnoreCase))
+    {
+        return await ReceiveChunkedFileAsync(httpRequest, options, fileStorageService, apiKeyProtectionService, logger, cancellationToken);
+    }
+
+    if (!httpRequest.HasJsonContentType())
+    {
+        return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
+    }
+
+    FileTransferRequest? request;
+    try
+    {
+        request = await httpRequest.ReadFromJsonAsync<FileTransferRequest>(cancellationToken);
+    }
+    catch (JsonException)
+    {
+        return Results.BadRequest();
+    }
+
+    if (request is null)
+    {
+        return Results.BadRequest();
     }
 
     if (string.IsNullOrWhiteSpace(request.FileName) || string.IsNullOrWhiteSpace(request.ContentBase64))
@@ -266,13 +294,33 @@ app.MapGet("/api/v1/files/{fileName}", async (
         return Results.NotFound();
     }
 
-    await using var source = storedFile.Content;
-    const int maxLegacyFileBytes = 90_000_000;
-    if (source.Length > maxLegacyFileBytes)
+    var source = storedFile.Content;
+    httpRequest.HttpContext.Response.Headers.Vary = "Accept";
+    var accept = httpRequest.GetTypedHeaders().Accept;
+    var chunkQuality = accept?.Where(static value => string.Equals(value.MediaType.Value, "application/x-ndjson", StringComparison.OrdinalIgnoreCase))
+        .Select(static value => value.Quality.GetValueOrDefault(1)).DefaultIfEmpty(0).Max() ?? 0;
+    var jsonQuality = accept?.Where(static value => string.Equals(value.MediaType.Value, "application/json", StringComparison.OrdinalIgnoreCase))
+        .Select(static value => value.Quality.GetValueOrDefault(1)).DefaultIfEmpty(0).Max() ?? 0;
+    var acceptsJsonWildcard = accept?.Any(static value =>
+        (value.MediaType.Value == "*/*" || value.MediaType.Value == "application/*") && value.Quality.GetValueOrDefault(1) > 0) == true;
+    var useChunks = chunkQuality > 0 && chunkQuality >= jsonQuality &&
+        (source.Length > ChunkedFileTransfer.RawPartBytes || (jsonQuality == 0 && !acceptsJsonWildcard));
+    if (source.Length > ChunkedFileTransfer.RawPartBytes || useChunks)
     {
-        return Results.Problem("File is too large for the legacy JSON endpoint. Use the chunked download endpoint.", statusCode: StatusCodes.Status413PayloadTooLarge);
+        httpRequest.HttpContext.Response.RegisterForDisposeAsync(source);
+        if (useChunks)
+        {
+            return Results.Stream(async output =>
+            {
+                using var content = ChunkedFileTransfer.CreateContent(source, storedFile.FileName);
+                await content.CopyToAsync(output, cancellationToken);
+            }, "application/x-ndjson");
+        }
+
+        return Results.Stream(output => LegacyJsonDownload.WriteAsync(output, storedFile, cancellationToken), "application/json");
     }
 
+    await using var ownedSource = source;
     var bytes = new byte[(int)source.Length];
     await source.ReadExactlyAsync(bytes, cancellationToken);
     return Results.Ok(new StoredFileContentResponse(storedFile.FileName, Convert.ToBase64String(bytes), bytes.LongLength, storedFile.LastModifiedUtc));

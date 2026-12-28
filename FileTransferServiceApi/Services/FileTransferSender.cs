@@ -28,6 +28,6 @@ public static class FileTransferSender
         }
 
         using var content = ChunkedFileTransfer.CreateContent(source, fileName);
-        return await client.PostAsync("/api/v1/files/chunks", content, cancellationToken);
+        return await client.PostAsync("/api/v1/files", content, cancellationToken);
     }
 }
